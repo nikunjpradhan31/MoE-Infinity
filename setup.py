@@ -139,6 +139,8 @@ CUTLASS_DIR = os.path.expanduser(os.environ.get("CUTLASS_DIR", "~/cutlass"))
 CUDA_HOME = _find_cuda_home()
 os.environ["CUDA_HOME"] = CUDA_HOME
 cpp_extension.CUDA_HOME = CUDA_HOME
+_CUDA_LIB_DIR = os.path.join(CUDA_HOME, "targets", "x86_64-linux", "lib")
+_CUDA_INCLUDE_DIR = os.path.join(CUDA_HOME, "targets", "x86_64-linux", "include")
 
 
 def _find_nvtx_include_dir() -> Optional[str]:
@@ -168,9 +170,18 @@ COMMON_INCLUDE_PATHS = [
     get_path("extensions"),
     os.path.join(CUTLASS_DIR, "include"),
     os.path.join(CUTLASS_DIR, "tools/util/include"),
+    os.path.join(CUDA_HOME, "include"),
+    os.path.join(CUDA_HOME, "include", "cccl"),
+    # Add conda-specific CUDA include path
+    _CUDA_INCLUDE_DIR,
+    os.path.join(_CUDA_INCLUDE_DIR, "cccl"),
 ]
 if COMMON_NVTX_INCLUDE_DIR is not None:
     COMMON_INCLUDE_PATHS.append(COMMON_NVTX_INCLUDE_DIR)
+# Add nsight-compute nvtx include if present
+_nvtx_include_path = "/opt/conda/nsight-compute-2025.3.1/host/target-linux-x64/nvtx/include"
+if os.path.isdir(_nvtx_include_path):
+    COMMON_INCLUDE_PATHS.append(_nvtx_include_path)
 
 # Common compile args
 COMMON_NVCC_ARGS = [
@@ -323,6 +334,8 @@ _STORE_EXTRA_LINK_ARGS = [
 
 if TORCH_LIB_DIR:
     _STORE_EXTRA_LINK_ARGS.append(f"-Wl,-rpath,{TORCH_LIB_DIR}")
+if os.path.isdir(_CUDA_LIB_DIR):
+    _STORE_EXTRA_LINK_ARGS.append(f"-Wl,-rpath,{_CUDA_LIB_DIR}")
 
 # libcuda (-lcuda) ships with the GPU driver, not the toolkit, so it is
 # missing on driverless build machines (CI). Link against the toolkit's stub
@@ -330,7 +343,7 @@ if TORCH_LIB_DIR:
 # loaded at runtime on GPUs.
 _CUDA_STUBS_DIR = os.path.join(CUDA_HOME, "lib64", "stubs")
 _STORE_LIBRARY_DIRS = (
-    [_CUDA_STUBS_DIR] if os.path.isdir(_CUDA_STUBS_DIR) else []
+    [_CUDA_STUBS_DIR, _CUDA_LIB_DIR] if os.path.isdir(_CUDA_STUBS_DIR) else [_CUDA_LIB_DIR]
 )
 
 # _engine extension: compute kernels (fused_glu + expert_gemm)

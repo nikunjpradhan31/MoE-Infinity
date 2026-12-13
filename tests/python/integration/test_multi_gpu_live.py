@@ -111,8 +111,6 @@ def test_multi_gpu_expert_distribution():
 
     print("\nRunning inference...")
     input_text = "Translate English to German: How old are you?"
-    # The prompt goes where the engine expects it (the resolver generate() uses:
-    # the backbone is on the last visible GPU, not necessarily cuda:0).
     input_device = model._resolve_native_input_device()
     print(f"  Input device: {input_device}")
     input_ids = tokenizer(input_text, return_tensors="pt").input_ids.to(

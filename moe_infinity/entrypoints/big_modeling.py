@@ -6,6 +6,12 @@ from typing import Any, Dict, Optional, Union
 
 import torch
 
+from moe_infinity.utils.arguments import copy_args_to_device, copy_kwargs_to_device
+from moe_infinity.utils.device import (
+    get_default_device,
+    resolve_model_input_device,
+)
+
 warnings.filterwarnings("ignore")
 
 
@@ -364,13 +370,21 @@ class MoE:
         from transformers import GenerationConfig
         from transformers.generation.utils import GenerationMixin
 
-        if not hasattr(self.model, "generate"):
-            cls = self.model.__class__
-            self.model.__class__ = type(
-                cls.__name__,
-                (GenerationMixin, cls),
-                {},
-            )
+        # Transformers uses model.device to place inputs before calling
+        # forward. Offloaded parameters can be CPU placeholders at that point.
+        input_device = self._resolve_native_input_device()
+        cls = type(self.model)
+        bases = (
+            (cls,) if hasattr(self.model, "generate") else (GenerationMixin, cls)
+        )
+        self.model.__class__ = type(
+            cls.__name__,
+            bases,
+            {
+                "__module__": cls.__module__,
+                "device": property(lambda model: input_device),
+            },
+        )
         if getattr(self.model, "generation_config", None) is None:
             self.model.generation_config = GenerationConfig.from_model_config(
                 self.model.config
@@ -543,7 +557,7 @@ class MoE:
         )
         num_cpu_blocks = max(32, num_gpu_blocks * 2)
 
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device(get_default_device())
         device_id = int(device.index or 0)
         from moe_store.wrappers.deepseek_mla_attention import (
             is_deepseek_mla_eligible,
@@ -562,7 +576,6 @@ class MoE:
             block_size=kv_spec.block_size,
             device_id=device_id,
         )
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         mla_cache = None
         if mla_enabled:
             from moe_infinity.serving.mla_cache import MLAPagedKVCache
@@ -768,40 +781,7 @@ class MoE:
         )
 
     def _resolve_native_input_device(self) -> torch.device:
-        """Input device for the native forward (mirrors engine._resolve_device).
-
-        The OffloadEngine-managed backbone is resident on the LAST visible GPU,
-        so hard-coding ``cuda:0`` mismatches ``embed_tokens`` on multi-GPU runs.
-        """
-        if not torch.cuda.is_available():
-            model_device = getattr(self.model, "device", None)
-            if isinstance(
-                model_device, torch.device
-            ) and model_device.type not in ("meta", "cpu"):
-                return model_device
-            return torch.device("cpu")
-
-        get_embed = getattr(self.model, "get_input_embeddings", None)
-        if callable(get_embed):
-            try:
-                weight = getattr(get_embed(), "weight", None)
-                embed_device = getattr(weight, "device", None)
-            except Exception:
-                embed_device = None
-            if (
-                isinstance(embed_device, torch.device)
-                and embed_device.type == "cuda"
-            ):
-                return embed_device
-
-        model_device = getattr(self.model, "device", None)
-        if (
-            isinstance(model_device, torch.device)
-            and model_device.type == "cuda"
-        ):
-            return model_device
-
-        return torch.device(f"cuda:{torch.cuda.device_count() - 1}")
+        return resolve_model_input_device(self.model)
 
     def _native_model_forward(
         self, token_ids: list[int], _attention_metadata: object
@@ -1564,7 +1544,12 @@ class MoE:
 
         self._configure_hook(input_ids)
 
-        return self.model(input_ids, *args, **kwargs)
+        device = self._resolve_native_input_device()
+        return self.model(
+            input_ids.to(device),
+            *copy_args_to_device(device, args),
+            **copy_kwargs_to_device(device, kwargs),
+        )
 
     def __call__(self, *args, **kwargs) -> Any:
         """

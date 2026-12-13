@@ -106,10 +106,12 @@ class _ServingEngine:
         return self.backend
 
 
-def _runner(model: torch.nn.Module, device: str = "cpu") -> ModelRunner:
+def _runner(
+    model: torch.nn.Module, device: str = "cpu", kv_device: str | None = None
+) -> ModelRunner:
     return ModelRunner(
         model,
-        _ServingEngine(_backend(device)),
+        _ServingEngine(_backend(kv_device or device)),
         device=torch.device(device),
     )
 
@@ -247,10 +249,29 @@ def test_runner_detects_shim_and_registers_layers() -> None:
     runner.require_paged_kv_history()
 
 
-@pytest.mark.parametrize("device", DEVICES)
-def test_paged_decode_matches_hf_generate(device: str) -> None:
+@pytest.mark.parametrize(
+    "device,kv_device",
+    [
+        ("cpu", "cpu"),
+        pytest.param(
+            "cuda:0",
+            "cuda:0",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+        pytest.param(
+            "cuda:1",
+            "cuda:0",
+            marks=pytest.mark.skipif(
+                torch.cuda.device_count() < 2, reason="requires two GPUs"
+            ),
+        ),
+    ],
+)
+def test_paged_decode_matches_hf_generate(device: str, kv_device: str) -> None:
     model = _build_model(device=device)
-    runner = _runner(model, device)
+    runner = _runner(model, device, kv_device)
     seqs = _Sequences()
     for seq_id, prompt in PROMPTS.items():
         seqs.add(seq_id, prompt)

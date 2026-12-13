@@ -1612,7 +1612,11 @@ async def _initialize_model() -> None:
             getattr(args, "min_free_mla_blocks_after_admission", 1)
         )
         moe_config = {
-            "offload_path": os.path.join(args.offload_dir, args.model),
+            # Use --offload-dir verbatim. os.path.join(offload_dir, model) is a
+            # no-op when the model path is absolute, silently writing the offload
+            # store into the checkpoint directory and mixing stores built under
+            # different topologies.
+            "offload_path": args.offload_dir,
             "device_memory_ratio": args.device_memory_ratio,
             "phase_specific_expert_policy": bool(
                 getattr(args, "phase_specific_expert_policy", False)

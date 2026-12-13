@@ -371,6 +371,24 @@ def _arch_name(config: object) -> str:
     return name
 
 
+def _mixtral_model_param_alias(name: str, config: object) -> Optional[str]:
+    """Map a transformers-v5 Mixtral module name to its offload-store name.
+
+    transformers v5 exposes the Mixtral MoE block as ``.mlp`` while the store
+    (and ``parse_expert_id``) canonicalise it to the v4 ``.block_sparse_moe``
+    namespace — see ``_remap_v5_batched_experts``. The module params therefore
+    never match ``name_id_map`` keys, so ``setup_archer_hooks``/``get_topology``
+    skip the router gate and every expert, leaving them as ``(1,)`` empty-init
+    placeholders (which later fail in ``self.gate(...)``). Alias the module-side
+    name onto the same tensor id so they are registered and materialised.
+    """
+    if "mixtral" not in _arch_name(config):
+        return None
+    if ".mlp." not in name:
+        return None
+    return name.replace(".mlp.", ".block_sparse_moe.", 1)
+
+
 def _remap_v5_batched_experts(
     state_dict: Dict[str, torch.Tensor], config: object
 ) -> None:
@@ -1586,6 +1604,10 @@ class OffloadEngine(object):
                                 name_without_prefix
                             ]
                             self.name_id_map.pop(name_without_prefix)
+                    if name not in self.name_id_map:
+                        alias = _mixtral_model_param_alias(name, self.config)
+                        if alias is not None and alias in self.name_id_map:
+                            self.name_id_map[name] = self.name_id_map[alias]
                     param.ar_id = self.name_id_map.get(name, None)
 
                 # Tied embeddings: lm_head.weight shares storage with the
@@ -1775,7 +1797,7 @@ class OffloadEngine(object):
                     in ("glm5_next", "minimax_m3_vl", "qwen3_5_moe", "hy_v3")
                     and torch.cuda.is_available()
                 ):
-                    _resident_device = torch.device("cuda", 0)
+                    _resident_device = torch.device(get_default_device())
                     for _pname, _param in model.named_parameters(recurse=True):
                         if _pname not in self.name_id_map:
                             _param.data = _param.data.to(_resident_device)
@@ -2177,8 +2199,7 @@ class OffloadEngine(object):
         if not modules:
             return
 
-        num_devices = torch.cuda.device_count()
-        target = get_device(num_devices - 1) if num_devices else "cpu"
+        target = get_default_device()
 
         def _set(param, tensor, *, cast_dtype=None):
             data = tensor
@@ -2536,30 +2557,26 @@ class OffloadEngine(object):
                 new_args = output.to(device)
             return new_args
 
-        def gen_args_hook(
-            key, input_device_index, output_device_index, tensors
-        ):
-            keys = key.split(".")
-            m = model
-            for k in keys:
-                if k.isdigit():
-                    m = m[int(k)]
-                else:
-                    m = getattr(m, k)
+        dense_devices = {}
 
-            m.register_forward_pre_hook(
+        def gen_args_hook(key, input_device, tensors):
+            module = model.get_submodule(key)
+            dense_devices[module] = input_device
+            module.register_forward_pre_hook(
                 functools.partial(
                     _pre_forward_input_hook,
-                    device=input_device_index,
+                    device=input_device,
                     tensors=tensors,
                 ),
                 prepend=True,
                 with_kwargs=True,
             )
             if "lm_head" in key:
-                m.register_forward_hook(
+                module.register_forward_hook(
                     functools.partial(
-                        _post_forward_output_hook, device=0, tensors=tensors
+                        _post_forward_output_hook,
+                        device=torch.device(get_default_device()),
+                        tensors=tensors,
                     ),
                     prepend=False,
                 )
@@ -2572,11 +2589,9 @@ class OffloadEngine(object):
         ):
             expert_layer_id = moe_text_config(self.config).first_k_dense_replace
 
-        output_device_index = None
         for key, tensors in topo:
             if "shared" in key or "lm_head" in key:
                 key = key.split(".")[0]
-                output_device_index = 0
 
             if "expert" in key:
                 for expert_idx, expert_tensors in enumerate(tensors):
@@ -2599,12 +2614,12 @@ class OffloadEngine(object):
                     tensors[0]
                 )
                 gen_args_hook(
-                    key, input_device_index, output_device_index, tensors[0]
+                    key, torch.device(get_device(input_device_index)), tensors[0]
                 )
-                output_device_index = input_device_index
 
-        # likely one of them should be enough but just to be safe
-        self._register_hooks_recursively(model)
+        self._register_hooks_recursively(
+            model, dense_devices, torch.device(get_default_device()), count=[0]
+        )
 
     def _generate_param_id(self):
         param_id = self.param_id
@@ -2995,24 +3010,23 @@ class OffloadEngine(object):
 
         return tuple(restored)
 
-    def _register_hooks_recursively(self, module, count=[0]):
+    def _register_hooks_recursively(self, module, dense_devices, device, count):
         my_count = count[0]
         module.id = my_count
+        device = dense_devices.get(module, device)
 
         for child in module.children():
             count[0] = count[0] + 1
-            self._register_hooks_recursively(child, count=count)
+            self._register_hooks_recursively(child, dense_devices, device, count)
 
         @torch.no_grad()
         def _pre_forward_module_hook(module, args, kwargs):
-            device_list = []
-
             for param in (
                 p for p in module._parameters.values() if p is not None
             ):
                 if param.data_ptr() not in self.offload_set:
-                    num_devices = torch.cuda.device_count()
-                    param.data = param.data.to(get_device(num_devices - 1))
+                    if param.device != device:
+                        param.data = param.data.to(device)
                     continue
 
                 self.offload_set.remove(param.data_ptr())
@@ -3021,12 +3035,10 @@ class OffloadEngine(object):
                 )
                 self.offload_set.add(param.data_ptr())
 
-                device_list.append(param.device)
-
             for buf in (b for b in module._buffers.values() if b is not None):
                 if buf.data_ptr() not in self.offload_set:
-                    num_devices = torch.cuda.device_count()
-                    buf.data = buf.data.to(get_device(num_devices - 1))
+                    if buf.device != device:
+                        buf.data = buf.data.to(device)
                     continue
 
                 self.offload_set.remove(buf.data_ptr())
@@ -3034,8 +3046,6 @@ class OffloadEngine(object):
                     self.request_id, buf, getattr(buf, "ar_id", 0xFFFFFFFF)
                 )
                 self.offload_set.add(buf.data_ptr())
-
-                device_list.append(buf.device)
 
             # KV CACHE RELOAD POINT (T16)
             # When enable_kv_cache_offload=True, reload swapped-out KV cache here.
@@ -3049,13 +3059,10 @@ class OffloadEngine(object):
 
         @torch.no_grad()
         def _post_forward_module_hook(module, input, output):
-            device_list = []
-            param_not_offload = set()
             for param in (
                 p for p in module._parameters.values() if p is not None
             ):
                 if param.data_ptr() not in self.offload_set:
-                    param_not_offload.add(param.data_ptr())
                     continue
 
                 self.offload_set.remove(param.data_ptr())
@@ -3063,8 +3070,6 @@ class OffloadEngine(object):
                     self.request_id, param, getattr(param, "ar_id", 0xFFFFFFFF)
                 )
                 self.offload_set.add(param.data_ptr())
-
-                device_list.append(param.device)
 
             for buf in (b for b in module._buffers.values() if b is not None):
                 if buf.data_ptr() not in self.offload_set:
@@ -3075,8 +3080,6 @@ class OffloadEngine(object):
                     self.request_id, buf, getattr(buf, "ar_id", 0xFFFFFFFF)
                 )
                 self.offload_set.add(buf.data_ptr())
-
-                device_list.append(buf.device)
 
             # KV CACHE CAPTURE POINT (T16)
             # When enable_kv_cache_offload=True, capture past_key_values here.
@@ -3096,17 +3099,6 @@ class OffloadEngine(object):
                 self._capture_kv_cache(
                     seq_id=self.request_id, past_key_values=past_key_values
                 )
-
-            if param_not_offload:
-                if device_list:
-                    target = device_list[0]
-                else:
-                    num_devices = torch.cuda.device_count()
-                    target = torch.device(get_device(num_devices - 1))
-                if isinstance(output, torch.Tensor):
-                    return output.to(target)
-
-                return copy_args_to_device(target, output)
 
         # Pre forward hook
         self.forward_hooks.append(

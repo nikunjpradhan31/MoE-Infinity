@@ -109,6 +109,21 @@ def test_non_tensor_kwargs_pass_through_unchanged():
     assert seen_kwargs["generator"] is generator
 
 
+def test_offloaded_model_reports_the_execution_device_per_instance():
+    class OffloadedModel(_RecordingModel):
+        device = torch.device("cpu")
+        generation_config = object()
+
+    first = _make_hf_moe(OffloadedModel(), torch.device("cuda:0"))
+    second = _make_hf_moe(OffloadedModel(), torch.device("cuda:1"))
+    first._ensure_generation_mixin()
+    second._ensure_generation_mixin()
+
+    assert first.model.device == torch.device("cuda:0")
+    assert second.model.device == torch.device("cuda:1")
+    assert OffloadedModel().device == torch.device("cpu")
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 @pytest.mark.parametrize("ids_device", ["cpu", "cuda:0"])
 def test_resolver_target_is_the_embedding_device(ids_device):

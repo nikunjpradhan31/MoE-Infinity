@@ -28,10 +28,16 @@ CUDA_VISIBLE_DEVICES=0,1 python script.py
 
 Any visible order works, but it changes which physical GPU becomes logical `cuda:0` and therefore changes expert ownership.
 
+In the experiment harness, select the GPUs with `--gpu-ids 0,1` for offline
+inference and for the server launcher, or set `MOE_INFINITY_GPU_IDS=0,1` for
+`run_experiments.sh`. The harness records `--tp` as metadata.
+
 ## Device Selection
 
 - `torch.cuda.device_count()` reports the visible GPUs.
-- `get_default_device()` returns `cuda:0` when CUDA is available.
+- Generation inputs and the paged KV cache use logical `cuda:0` by default.
+- Resident tensors follow their decoder stage's device. Paged attention
+  returns its outputs to the GPU running the requesting layer.
 - `ArcherConfig.device_per_node` is set from `torch.cuda.device_count()`.
 - The expert dispatcher uses the visible device count, not PCIe slot order or UUIDs.
 - If you reorder `CUDA_VISIBLE_DEVICES`, you reorder logical ownership.

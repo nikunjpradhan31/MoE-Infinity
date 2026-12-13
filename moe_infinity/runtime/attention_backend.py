@@ -897,10 +897,12 @@ class PagedAttentionBackend:
         if metadata is None:
             raise ValueError("attention metadata is required")
 
+        # The KV store may live on a different GPU from the calling layer.
+        # Keep the result with the query for unpacking and output projection.
         if self._is_int8:
             return self._forward_int8(
                 query, key, value, metadata, scale=scale, layer_idx=layer_idx
-            )
+            ).to(query.device)
         slot_mapping = self._get_slot_mapping(metadata)
         is_prefill = self._is_prefill(metadata)
         if is_prefill and slot_mapping is None:
@@ -923,10 +925,10 @@ class PagedAttentionBackend:
                 metadata=metadata,
                 scale=scale,
                 layer_idx=layer_idx,
-            )
+            ).to(query.device)
         return self._decode_forward(
             query, metadata, scale=scale, layer_idx=layer_idx
-        )
+        ).to(query.device)
 
     def _forward_int8(
         self,

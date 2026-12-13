@@ -186,9 +186,9 @@ class MixtralPagedAttention(MixtralAttention):
                 f"but is {tuple(attn_output_tokens.shape)}"
             )
 
-        attn_output = attn_output_tokens.to(hidden_states.dtype).reshape(
-            *input_shape, -1
-        )
+        attn_output = attn_output_tokens.to(
+            device=hidden_states.device, dtype=hidden_states.dtype
+        ).reshape(*input_shape, -1)
         attn_output = cast(torch.Tensor, self.o_proj(attn_output))
         return attn_output, None
 

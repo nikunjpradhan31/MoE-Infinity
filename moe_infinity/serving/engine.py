@@ -17,6 +17,7 @@ from moe_infinity.memory.adaptive_memory import (
 )
 from moe_infinity.runtime.attention_backend import PagedAttentionBackend
 from moe_infinity.runtime.attention_types import DECODE_GRAPH_REASONS
+from moe_infinity.utils.device import resolve_model_input_device
 
 from ..engine.kv_transfer import (
     CudaKVTransferBackend,
@@ -2555,45 +2556,7 @@ class ContinuousBatchingEngine:
 
     @staticmethod
     def _resolve_device(model: object) -> torch.device:
-        model_device = getattr(model, "device", None)
-        if (
-            isinstance(model_device, torch.device)
-            and model_device.type == "cuda"
-        ):
-            if not torch.cuda.is_available():
-                return torch.device("cpu")
-            return model_device
-
-        parameters_fn = getattr(model, "parameters", None)
-        if callable(parameters_fn):
-            try:
-                parameter_source = parameters_fn()
-                if isinstance(parameter_source, Iterator):
-                    first_param = next(parameter_source, None)
-                elif isinstance(parameter_source, Iterable):
-                    first_param = next(iter(parameter_source), None)
-                else:
-                    first_param = None
-            except StopIteration:
-                first_param = None
-            except Exception:
-                first_param = None
-
-            if (
-                isinstance(first_param, torch.Tensor)
-                and first_param.device.type == "cuda"
-            ):
-                if not torch.cuda.is_available():
-                    return torch.device("cpu")
-                return first_param.device
-
-        # model.device / first_param.device returned "cpu" — when CUDA is
-        # available this means the model is managed by OffloadEngine which
-        # moves tensors to GPU during forward (model_offload.py:1117-1130).
-        if torch.cuda.is_available():
-            last_gpu = torch.cuda.device_count() - 1
-            return torch.device(f"cuda:{last_gpu}")
-        return torch.device("cpu")
+        return resolve_model_input_device(model)
 
     @staticmethod
     def _resolve_attention_backend(engine: object) -> object | None:
